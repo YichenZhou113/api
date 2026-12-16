@@ -109,22 +109,26 @@ func parseGPUComputeChunks(annotationKey, value string) (int64, error) {
 }
 
 // getGPUCompute returns the pod's compute for the legacy memory forms, where no annotation names the memory container.
-// validateGPUCompute rejects compute on more than one container, so the first one found is the only one.
+// Compute on more than one container is ambiguous: admission rejects it, and the scheduler, which also parses pods
+// admission never checked, treats it as no compute rather than picking a container by map order.
 func getGPUCompute(nvFractionsData map[string]NvFractionsContainerRequest) *GPUCompute {
+	var found *GPUCompute
 	for _, containerData := range nvFractionsData {
-		if containerData.Compute != nil {
-			return containerData.Compute
+		if containerData.Compute == nil {
+			continue
 		}
+		if found != nil {
+			return nil
+		}
+		found = containerData.Compute
 	}
-	return nil
+	return found
 }
 
 // validateGPUCompute rejects compute that can never be honoured given the rest of the pod.
-func validateGPUCompute(pod *v1.Pod, req *PodGPUFractionRequest) error {
-	nvFractionsData, err := ExtractNvFractionsData(pod)
-	if err != nil {
-		return err
-	}
+func validateGPUCompute(
+	pod *v1.Pod, req *PodGPUFractionRequest, nvFractionsData map[string]NvFractionsContainerRequest,
+) error {
 	for containerName, containerData := range nvFractionsData {
 		if containerData.Compute == nil {
 			continue

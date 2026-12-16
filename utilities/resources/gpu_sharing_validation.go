@@ -27,14 +27,15 @@ func ValidateGPUFractionRequest(pod *v1.Pod) error {
 		return err
 	}
 
-	if _, err := ExtractNvFractionsData(pod); err != nil {
+	nvFractionsData, err := ExtractNvFractionsData(pod)
+	if err != nil {
 		return err
 	}
 	req, err := ParsePodGPUFractionRequest(pod)
 	if err != nil {
 		return err
 	}
-	if err := validateGPUCompute(pod, req); err != nil {
+	if err := validateGPUCompute(pod, req, nvFractionsData); err != nil {
 		return err
 	}
 	if req == nil {
@@ -47,7 +48,7 @@ func ValidateGPUFractionRequest(pod *v1.Pod) error {
 	hasNvFractionalAnnotations := req.FractionType == FractionTypeNvFractions
 
 	// Structural NvFractions validation: container references, request ≤ limit, single container.
-	if err := validateNvFractionsAnnotations(hasNvFractionalAnnotations, pod); err != nil {
+	if err := validateNvFractionsAnnotations(hasNvFractionalAnnotations, pod, nvFractionsData); err != nil {
 		return err
 	}
 
@@ -243,14 +244,11 @@ func validatePortionLimitDecimalPrecision(rawValue, annotationKey string) error 
 	return nil
 }
 
-func validateNvFractionsAnnotations(hasNvFractionsAnnotation bool, pod *v1.Pod) error {
+func validateNvFractionsAnnotations(
+	hasNvFractionsAnnotation bool, pod *v1.Pod, fractionsData map[string]NvFractionsContainerRequest,
+) error {
 	if !hasNvFractionsAnnotation {
 		return nil
-	}
-
-	fractionsData, err := ExtractNvFractionsData(pod)
-	if err != nil {
-		return err
 	}
 
 	for containerName, containerData := range fractionsData {

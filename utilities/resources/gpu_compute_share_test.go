@@ -383,6 +383,16 @@ func TestParsePodGPUFractionRequest_ComputeComesFromTheMemoryContainer(t *testin
 			assert.Equal(t, &GPUCompute{Mode: timeSlicing, Request: 200}, req.Compute)
 		}
 	})
+
+	t.Run("a legacy gpu-fraction with compute on two containers has no compute", func(t *testing.T) {
+		pod := podWithAnnotations(ann(constants.GpuFraction, "0.5", requestKey("a"), "0.2", requestKey("b"), "0.4"))
+		for range 30 {
+			req, err := ParsePodGPUFractionRequest(pod)
+			assert.NoError(t, err)
+			assert.Equal(t, 0.5, req.Portion)
+			assert.Nil(t, req.Compute)
+		}
+	})
 }
 
 func TestValidateGPUFractionRequest_Compute(t *testing.T) {
@@ -534,6 +544,11 @@ func TestValidateGPUFractionRequest_Compute(t *testing.T) {
 				requestKey("sidecar"), "0.2"),
 			containers:        containers("main", "sidecar"),
 			wantErrContaining: "multiple containers",
+		},
+		{
+			name:              "compute key on a pod with no containers",
+			annotations:       ann(constants.GpuFraction, "0.5", requestKey("main"), "0.2"),
+			wantErrContaining: "not found",
 		},
 		{
 			name:              "compute key on a missing container",
