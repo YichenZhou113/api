@@ -5,16 +5,13 @@ package resources
 
 import (
 	"math"
-	"strings"
 	"testing"
 
-	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/kai-scheduler/api/constants"
 	schedulingv1alpha2 "github.com/kai-scheduler/api/scheduling/v1alpha2"
@@ -123,85 +120,44 @@ func TestParseGPUComputeChunks(t *testing.T) {
 	}
 }
 
-func TestGPUCompute_QoS(t *testing.T) {
-	tests := []struct {
-		name    string
-		compute *GPUCompute
-		want    GPUComputeQoS
-	}{
-		{"no compute keys are best-effort", nil, GPUComputeQoSBestEffort},
-		{"sm-sharing request alone", &GPUCompute{Mode: smSharing, Request: 3, Shareable: true}, GPUComputeQoSBurstable},
-		{"sm-sharing request below limit", &GPUCompute{Mode: smSharing, Request: 2, Limit: ptr.To(int64(4)), Shareable: true}, GPUComputeQoSBurstable},
-		{"sm-sharing request equal to limit", &GPUCompute{Mode: smSharing, Request: 3, Limit: ptr.To(int64(3)), Shareable: true}, GPUComputeQoSGuaranteed},
-		{"time-slicing request", &GPUCompute{Mode: timeSlicing, Request: 290, Shareable: true}, GPUComputeQoSBurstable},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, tt.compute.QoS())
-		})
-	}
-}
-
 // The valid-combinations matrix of the design, one case per cell.
 func TestExtractNvFractionsData_ComputeCombinations(t *testing.T) {
-	request, limit, shareable := requestKey("main"), limitKey("main"), shareableKey("main")
+	request, limit := requestKey("main"), limitKey("main")
 	memory := CalcGpuFractionAnnotationForContainer("main")
 
 	type testCase struct {
 		name        string
 		annotations map[string]string
 		want        *GPUCompute
-		wantQoS     GPUComputeQoS
 		wantErr     string
 	}
 	tests := []testCase{
 		// sm-sharing: valid.
 		{
-			name:        "sm-sharing none is best-effort",
+			name:        "sm-sharing none is memory-only",
 			annotations: annIn(smSharing, memory, "1Gi"),
-			wantQoS:     GPUComputeQoSBestEffort,
 		},
 		{
-			name:        "sm-sharing request is burstable with no upper bound",
+			name:        "sm-sharing request bursts with no upper bound",
 			annotations: annIn(smSharing, request, "3"),
-			want:        &GPUCompute{Mode: smSharing, Request: 3, Shareable: true},
-			wantQoS:     GPUComputeQoSBurstable,
+			want:        &GPUCompute{Mode: smSharing, Request: 3},
 		},
 		{
-			name:        "sm-sharing request equal to limit is guaranteed",
+			name:        "sm-sharing request equal to limit does not burst",
 			annotations: annIn(smSharing, request, "3", limit, "3"),
-			want:        &GPUCompute{Mode: smSharing, Request: 3, Limit: ptr.To(int64(3)), Shareable: true},
-			wantQoS:     GPUComputeQoSGuaranteed,
+			want:        &GPUCompute{Mode: smSharing, Request: 3, Limit: ptr.To(int64(3))},
 		},
 		{
-			name:        "sm-sharing guaranteed may hold its idle SMs with shareable false",
-			annotations: annIn(smSharing, request, "3", limit, "3", shareable, "false"),
-			want:        &GPUCompute{Mode: smSharing, Request: 3, Limit: ptr.To(int64(3)), Shareable: false},
-			wantQoS:     GPUComputeQoSGuaranteed,
-		},
-		{
-			name:        "sm-sharing request below limit is burstable",
+			name:        "sm-sharing request below limit bursts up to the limit",
 			annotations: annIn(smSharing, request, "2", limit, "4"),
-			want:        &GPUCompute{Mode: smSharing, Request: 2, Limit: ptr.To(int64(4)), Shareable: true},
-			wantQoS:     GPUComputeQoSBurstable,
+			want:        &GPUCompute{Mode: smSharing, Request: 2, Limit: ptr.To(int64(4))},
 		},
 		{
-			name:        "sm-sharing burstable with shareable true",
-			annotations: annIn(smSharing, request, "2", limit, "4", shareable, "true"),
-			want:        &GPUCompute{Mode: smSharing, Request: 2, Limit: ptr.To(int64(4)), Shareable: true},
-			wantQoS:     GPUComputeQoSBurstable,
+			name:        "sm-sharing shareable is the binder's and is not read",
+			annotations: annIn(smSharing, request, "2", limit, "4", shareableKey("main"), "false"),
+			want:        &GPUCompute{Mode: smSharing, Request: 2, Limit: ptr.To(int64(4))},
 		},
 		// sm-sharing: rejected.
-		{
-			name:        "sm-sharing burstable with shareable false",
-			annotations: annIn(smSharing, request, "2", limit, "4", shareable, "false"),
-			wantErr:     "gpu-compute.shareable=false is allowed only when request equals limit",
-		},
-		{
-			name:        "sm-sharing request alone with shareable false",
-			annotations: annIn(smSharing, request, "2", shareable, "false"),
-			wantErr:     "gpu-compute.shareable=false is allowed only when request equals limit",
-		},
 		{
 			name:        "sm-sharing request above limit",
 			annotations: annIn(smSharing, request, "4", limit, "2"),
@@ -211,21 +167,6 @@ func TestExtractNvFractionsData_ComputeCombinations(t *testing.T) {
 			name:        "sm-sharing limit alone",
 			annotations: annIn(smSharing, limit, "4"),
 			wantErr:     "gpu-compute.limit requires gpu-compute.request",
-		},
-		{
-			name:        "sm-sharing shareable alone",
-			annotations: annIn(smSharing, shareable, "true"),
-			wantErr:     "gpu-compute.shareable requires gpu-compute.request",
-		},
-		{
-			name:        "sm-sharing shareable that is not a boolean",
-			annotations: annIn(smSharing, request, "3", limit, "3", shareable, "maybe"),
-			wantErr:     "gpu-compute.shareable must be true or false",
-		},
-		{
-			name:        "sm-sharing shareable written as 1 is not a boolean",
-			annotations: annIn(smSharing, request, "3", limit, "3", shareable, "1"),
-			wantErr:     "gpu-compute.shareable must be true or false",
 		},
 	}
 
@@ -248,27 +189,13 @@ func TestExtractNvFractionsData_ComputeCombinations(t *testing.T) {
 		suffix := " (mode " + string(mode) + ")"
 		tests = append(tests,
 			testCase{
-				name:        "time-slicing none is best-effort" + suffix,
+				name:        "time-slicing none is memory-only" + suffix,
 				annotations: annIn(mode, memory, "1Gi"),
-				wantQoS:     GPUComputeQoSBestEffort,
 			},
 			testCase{
 				name:        "time-slicing request is a fixed-point share" + suffix,
 				annotations: annIn(mode, request, "0.29"),
-				want:        &GPUCompute{Mode: timeSlicing, Request: 290, Shareable: true},
-				wantQoS:     GPUComputeQoSBurstable,
-			},
-			testCase{
-				name:        "time-slicing ignores shareable false" + suffix,
-				annotations: annIn(mode, request, "0.5", shareable, "false"),
-				want:        &GPUCompute{Mode: timeSlicing, Request: 500, Shareable: true},
-				wantQoS:     GPUComputeQoSBurstable,
-			},
-			testCase{
-				name:        "time-slicing ignores a shareable that is not a boolean" + suffix,
-				annotations: annIn(mode, request, "0.5", shareable, "maybe"),
-				want:        &GPUCompute{Mode: timeSlicing, Request: 500, Shareable: true},
-				wantQoS:     GPUComputeQoSBurstable,
+				want:        &GPUCompute{Mode: timeSlicing, Request: 290},
 			},
 			testCase{
 				name:        "time-slicing rejects a limit next to a request" + suffix,
@@ -279,11 +206,6 @@ func TestExtractNvFractionsData_ComputeCombinations(t *testing.T) {
 				name:        "time-slicing rejects a limit alone" + suffix,
 				annotations: annIn(mode, limit, "0.5"),
 				wantErr:     "gpu-compute.limit is not supported with time-slicing; use gpu-compute.request",
-			},
-			testCase{
-				name:        "time-slicing rejects shareable alone" + suffix,
-				annotations: annIn(mode, shareable, "true"),
-				wantErr:     "gpu-compute.shareable requires gpu-compute.request",
 			})
 		for _, value := range []string{"1", "1.0", "1.5", "0", "0.1234", "abc", "3"} {
 			tests = append(tests, testCase{
@@ -302,7 +224,6 @@ func TestExtractNvFractionsData_ComputeCombinations(t *testing.T) {
 				return
 			}
 			assert.Equal(t, tt.want, got["main"].Compute)
-			assert.Equal(t, tt.wantQoS, got["main"].Compute.QoS())
 		})
 	}
 }
@@ -311,7 +232,7 @@ func TestExtractNvFractionsData_ComputeKeys(t *testing.T) {
 	t.Run("a compute request on a container with no memory request", func(t *testing.T) {
 		got, err := ExtractNvFractionsData(podWithAnnotations(ann(requestKey("main"), "0.2")))
 		assert.NoError(t, err)
-		assert.Equal(t, &GPUCompute{Mode: timeSlicing, Request: 200, Shareable: true}, got["main"].Compute)
+		assert.Equal(t, &GPUCompute{Mode: timeSlicing, Request: 200}, got["main"].Compute)
 		assert.Nil(t, got["main"].Request)
 	})
 
@@ -321,16 +242,18 @@ func TestExtractNvFractionsData_ComputeKeys(t *testing.T) {
 			requestKey("b"), "0.4",
 		)))
 		assert.NoError(t, err)
-		assert.Equal(t, &GPUCompute{Mode: smSharing, Request: 2, Shareable: true}, got["a"].Compute)
-		assert.Equal(t, &GPUCompute{Mode: timeSlicing, Request: 400, Shareable: true}, got["b"].Compute)
+		assert.Equal(t, &GPUCompute{Mode: smSharing, Request: 2}, got["a"].Compute)
+		assert.Equal(t, &GPUCompute{Mode: timeSlicing, Request: 400}, got["b"].Compute)
 	})
 
-	t.Run("the applied annotation is accepted and ignored, whatever its value", func(t *testing.T) {
-		for _, value := range []string{"0.375", "abc"} {
-			got, err := ExtractNvFractionsData(podWithAnnotations(ann(
-				CalcGpuFractionAnnotationForContainer("main"), "1Gi", computeAppliedKey("main"), value)))
-			assert.NoError(t, err)
-			assert.Nil(t, got["main"].Compute)
+	t.Run("the applied and shareable annotations are accepted and ignored, whatever their value", func(t *testing.T) {
+		for _, key := range []string{computeAppliedKey("main"), shareableKey("main")} {
+			for _, value := range []string{"0.375", "false", "abc"} {
+				got, err := ExtractNvFractionsData(podWithAnnotations(ann(
+					CalcGpuFractionAnnotationForContainer("main"), "1Gi", key, value)))
+				assert.NoError(t, err)
+				assert.Nil(t, got["main"].Compute)
+			}
 		}
 	})
 
@@ -347,9 +270,9 @@ func TestExtractNvFractionsData_ComputeKeys(t *testing.T) {
 }
 
 func TestParsePodGPUFractionRequest_Compute(t *testing.T) {
-	smBurstable := &GPUCompute{Mode: smSharing, Request: 2, Limit: ptr.To(int64(4)), Shareable: true}
+	smBurstable := &GPUCompute{Mode: smSharing, Request: 2, Limit: ptr.To(int64(4))}
 	timeSliced := func(milliShare int64) *GPUCompute {
-		return &GPUCompute{Mode: timeSlicing, Request: milliShare, Shareable: true}
+		return &GPUCompute{Mode: timeSlicing, Request: milliShare}
 	}
 
 	tests := []struct {
@@ -368,7 +291,7 @@ func TestParsePodGPUFractionRequest_Compute(t *testing.T) {
 				requestKey("server"), "3", limitKey("server"), "3"),
 			wantFractionType: FractionTypeNvFractions,
 			wantNumDevices:   1,
-			wantCompute:      &GPUCompute{Mode: smSharing, Request: 3, Limit: ptr.To(int64(3)), Shareable: true},
+			wantCompute:      &GPUCompute{Mode: smSharing, Request: 3, Limit: ptr.To(int64(3))},
 		},
 		{
 			name: "NvFractions memory limit only",
@@ -434,7 +357,6 @@ func TestParsePodGPUFractionRequest_Compute(t *testing.T) {
 			assert.Equal(t, tt.wantFractionType, req.FractionType)
 			assert.Equal(t, tt.wantNumDevices, req.NumDevices)
 			assert.Equal(t, tt.wantCompute, req.Compute)
-			assert.Equal(t, tt.wantCompute.QoS(), req.Compute.QoS())
 		})
 	}
 }
@@ -458,7 +380,7 @@ func TestParsePodGPUFractionRequest_ComputeComesFromTheMemoryContainer(t *testin
 		for range 30 {
 			req, err := ParsePodGPUFractionRequest(pod)
 			assert.NoError(t, err)
-			assert.Equal(t, &GPUCompute{Mode: timeSlicing, Request: 200, Shareable: true}, req.Compute)
+			assert.Equal(t, &GPUCompute{Mode: timeSlicing, Request: 200}, req.Compute)
 		}
 	})
 }
@@ -545,7 +467,7 @@ func TestValidateGPUFractionRequest_Compute(t *testing.T) {
 			containers:  containers("sidecar", "trainer"),
 		},
 		{
-			name: "time-slicing ignores shareable",
+			name: "a binder-written shareable is accepted",
 			annotations: ann(
 				CalcGpuFractionAnnotationForContainer("main"), "1Gi",
 				requestKey("main"), "0.3", shareableKey("main"), "false"),
@@ -638,39 +560,6 @@ func TestValidateGPUFractionRequest_Compute(t *testing.T) {
 			assertErrorContains(t, ValidateGPUFractionRequest(pod), tt.wantErrContaining)
 		})
 	}
-}
-
-// The hint is for debugging a workload, not something to print on every admission.
-func TestLogShareableIgnored_IsVerbose(t *testing.T) {
-	for verbosity, wantLogged := range map[int]bool{3: false, 4: true} {
-		var logged strings.Builder
-		logger := funcr.New(func(prefix, args string) { logged.WriteString(args) }, funcr.Options{Verbosity: verbosity})
-		logShareableIgnored(logger, shareableKey("main"))
-		assert.Equal(t, wantLogged, logged.Len() > 0, "verbosity %d", verbosity)
-	}
-}
-
-func TestValidateGPUFractionRequest_LogsIgnoredShareable(t *testing.T) {
-	var logged strings.Builder
-	log.SetLogger(funcr.New(func(prefix, args string) { logged.WriteString(prefix + " " + args + "\n") },
-		funcr.Options{Verbosity: 4}))
-
-	validate := func(annotations map[string]string) {
-		pod := &v1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Annotations: annotations},
-			Spec:       v1.PodSpec{Containers: containers("main")},
-		}
-		assert.NoError(t, ValidateGPUFractionRequest(pod))
-	}
-	memory := CalcGpuFractionAnnotationForContainer("main")
-
-	validate(annIn(smSharing, memory, "1Gi", requestKey("main"), "3", limitKey("main"), "3", shareableKey("main"), "false"))
-	validate(annIn(timeSlicing, memory, "1Gi", requestKey("main"), "0.3"))
-	assert.Empty(t, logged.String(), "shareable is honoured under sm-sharing and absent otherwise: nothing to log")
-
-	validate(annIn(timeSlicing, memory, "1Gi", requestKey("main"), "0.3", shareableKey("main"), "false"))
-	assert.Contains(t, logged.String(), "gpu-compute.shareable")
-	assert.Contains(t, logged.String(), "time-slicing")
 }
 
 func containers(names ...string) []v1.Container {

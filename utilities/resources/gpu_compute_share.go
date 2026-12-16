@@ -8,21 +8,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/go-logr/logr"
 	v1 "k8s.io/api/core/v1"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/kai-scheduler/api/constants"
 	schedulingv1alpha2 "github.com/kai-scheduler/api/scheduling/v1alpha2"
-)
-
-// GPUComputeQoS is the compute quality-of-service class of a container, with the Kubernetes meaning.
-type GPUComputeQoS string
-
-const (
-	GPUComputeQoSGuaranteed GPUComputeQoS = "Guaranteed"
-	GPUComputeQoSBurstable  GPUComputeQoS = "Burstable"
-	GPUComputeQoSBestEffort GPUComputeQoS = "BestEffort"
 )
 
 // GPUComputeShareScale is the number of fixed-point units in one whole GPU of time-slicing compute. It must be a
@@ -41,25 +30,11 @@ type GPUCompute struct {
 	Request int64
 	// Limit is nil when there is no upper bound; it is always nil under time-slicing.
 	Limit *int64
-	// Shareable defaults to true and is always true under time-slicing.
-	Shareable bool
-}
-
-// QoS derives the compute QoS class from Request and Limit. It is safe to call on a nil receiver, which is BestEffort.
-func (c *GPUCompute) QoS() GPUComputeQoS {
-	switch {
-	case c == nil:
-		return GPUComputeQoSBestEffort
-	case c.Limit != nil && *c.Limit == c.Request:
-		return GPUComputeQoSGuaranteed
-	default:
-		return GPUComputeQoSBurstable
-	}
 }
 
 // rawGPUCompute holds annotation values until the container's mode is known, since the mode decides how they are read.
 type rawGPUCompute struct {
-	request, limit, shareable *string
+	request, limit *string
 }
 
 func gpuComputeAnnotationKey(containerName, suffix string) string {
@@ -76,20 +51,16 @@ func newGPUCompute(
 	}
 	requestKey := gpuComputeAnnotationKey(containerName, constants.GpuComputeRequestSuffix)
 	limitKey := gpuComputeAnnotationKey(containerName, constants.GpuComputeLimitSuffix)
-	shareableKey := gpuComputeAnnotationKey(containerName, constants.GpuComputeShareableSuffix)
 	requestName := strings.TrimPrefix(constants.GpuComputeRequestSuffix, ".")
 
 	if mode != schedulingv1alpha2.GPUComputeSharingModeSMSharing && raw.limit != nil {
 		return nil, fmt.Errorf("%s is not supported with time-slicing; use %s", limitKey, requestName)
 	}
 	if raw.request == nil {
-		if raw.limit != nil {
-			return nil, fmt.Errorf("%s requires %s", limitKey, requestName)
-		}
-		return nil, fmt.Errorf("%s requires %s", shareableKey, requestName)
+		return nil, fmt.Errorf("%s requires %s", limitKey, requestName)
 	}
 
-	compute := &GPUCompute{Mode: mode, Shareable: true}
+	compute := &GPUCompute{Mode: mode}
 	var err error
 	if mode != schedulingv1alpha2.GPUComputeSharingModeSMSharing {
 		compute.Request, err = parseGPUComputeShare(requestKey, *raw.request)
@@ -108,19 +79,6 @@ func newGPUCompute(
 			return nil, fmt.Errorf("%s must not exceed %s", requestKey, strings.TrimPrefix(constants.GpuComputeLimitSuffix, "."))
 		}
 		compute.Limit = &limit
-	}
-	if raw.shareable != nil {
-		switch *raw.shareable {
-		case "true":
-		case "false":
-			compute.Shareable = false
-		default:
-			return nil, fmt.Errorf("%s must be true or false, got %q", shareableKey, *raw.shareable)
-		}
-		// Capacity a Burstable container borrows can be taken back only from shareable partitions.
-		if !compute.Shareable && compute.QoS() != GPUComputeQoSGuaranteed {
-			return nil, fmt.Errorf("%s=false is allowed only when request equals limit", shareableKey)
-		}
 	}
 	return compute, nil
 }
@@ -174,22 +132,13 @@ func validateGPUCompute(pod *v1.Pod, req *PodGPUFractionRequest) error {
 		requestKey := gpuComputeAnnotationKey(containerName, constants.GpuComputeRequestSuffix)
 
 		if req == nil {
-			return fmt.Errorf("%s requires a GPU memory fraction (gpu-fraction, gpu-memory or .gpu-memory.request)",
-				requestKey)
+			return fmt.Errorf("%s requires a GPU memory fraction "+
+				"(gpu-fraction, gpu-memory, .gpu-memory.request or .gpu-memory.limit)", requestKey)
 		}
 		// Resolving the fraction container also rejects compute on another or a missing container.
 		if _, err := GetFractionContainerRef(pod); err != nil {
 			return err
 		}
-		shareableKey := gpuComputeAnnotationKey(containerName, constants.GpuComputeShareableSuffix)
-		if _, set := pod.Annotations[shareableKey]; set &&
-			containerData.Compute.Mode == schedulingv1alpha2.GPUComputeSharingModeTimeSlicing {
-			logShareableIgnored(log.Log.WithName("gpu-compute"), shareableKey)
-		}
 	}
 	return nil
-}
-
-func logShareableIgnored(logger logr.Logger, annotationKey string) {
-	logger.V(4).Info("Ignoring gpu-compute.shareable: it has no meaning under time-slicing", "annotation", annotationKey)
 }

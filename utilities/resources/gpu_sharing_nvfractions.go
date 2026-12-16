@@ -85,7 +85,7 @@ func extractNvFractionsData(pod *v1.Pod, skipUnknownSuffixes bool) (map[string]N
 			continue
 		}
 		switch annotationType {
-		case nvFractionsDevicesAnnotation, nvFractionsComputeAppliedAnnotation:
+		case nvFractionsDevicesAnnotation, nvFractionsComputeShareableAnnotation, nvFractionsComputeAppliedAnnotation:
 			// Written by the binder and gpu-fractioning, not part of the request.
 			continue
 		case nvFractionsRequestAnnotation:
@@ -100,17 +100,13 @@ func extractNvFractionsData(pod *v1.Pod, skipUnknownSuffixes bool) (map[string]N
 				return nil, err
 			}
 			containerData.Limit = &gpuMemory
-		case nvFractionsComputeRequestAnnotation, nvFractionsComputeLimitAnnotation,
-			nvFractionsComputeShareableAnnotation:
+		case nvFractionsComputeRequestAnnotation, nvFractionsComputeLimitAnnotation:
 			// Parsed after the loop, once the compute mode is known.
 			raw := rawCompute[containerName]
-			switch annotationType {
-			case nvFractionsComputeRequestAnnotation:
+			if annotationType == nvFractionsComputeRequestAnnotation {
 				raw.request = &annotationValue
-			case nvFractionsComputeLimitAnnotation:
+			} else {
 				raw.limit = &annotationValue
-			default:
-				raw.shareable = &annotationValue
 			}
 			rawCompute[containerName] = raw
 		}
