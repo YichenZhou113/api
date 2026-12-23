@@ -175,45 +175,41 @@ func isGPUConsumingRequest(request resourceapi.DeviceRequest) bool {
 		!ptr.Deref(request.Exactly.AdminAccess, false)
 }
 
-// countGPUDevicesFromClaim counts the GPU devices of a ResourceClaim: the requested count of
-// each ExactCount request, and for each "All" request the devices it was allocated, or 1 while
-// the claim is unallocated.
+// countGPUDevicesFromClaim counts the GPU devices of a ResourceClaim, summed over its requests.
 //
 // Exactly.Count is user-controlled (the apiserver only enforces > 0), so counts
 // are summed with SaturatingAdd to keep a very large total from wrapping
 // into a negative GPU request in downstream quota accounting.
 func countGPUDevicesFromClaim(claim *resourceapi.ResourceClaim) int64 {
 	totalCount := int64(0)
-
-	for _, request := range claim.Spec.Devices.Requests {
-		if !isGPUConsumingRequest(request) {
-			continue
-		}
-
-		switch request.Exactly.AllocationMode {
-		case resourceapi.DeviceAllocationModeExactCount:
-			if request.Exactly.Count > 0 {
-				totalCount = commonmath.SaturatingAdd(totalCount, request.Exactly.Count)
-			} else {
-				// Default to 1 if Count is not specified for ExactCount mode
-				totalCount = commonmath.SaturatingAdd(totalCount, 1)
-			}
-		case resourceapi.DeviceAllocationModeAll:
-			// An "All" request gets every matching device on the node it is allocated on, so its
-			// size is only known once the claim is allocated. Until then, count it as 1 device.
-			if claim.Status.Allocation != nil {
-				totalCount = commonmath.SaturatingAdd(totalCount,
-					countAllocatedDevicesForRequest(claim.Status.Allocation, request.Name))
-			} else {
-				totalCount = commonmath.SaturatingAdd(totalCount, 1)
-			}
-		default:
-			// Unknown allocation mode, skip this request
-			continue
-		}
+	for i := range claim.Spec.Devices.Requests {
+		totalCount = commonmath.SaturatingAdd(totalCount, countGPUDevicesFromRequest(claim, &claim.Spec.Devices.Requests[i]))
 	}
-
 	return totalCount
+}
+
+// countGPUDevicesFromRequest counts the GPU devices of one of the claim's requests: the requested
+// count of an ExactCount request, and for an "All" request the devices it was allocated, or 1 while
+// the claim is unallocated.
+func countGPUDevicesFromRequest(claim *resourceapi.ResourceClaim, request *resourceapi.DeviceRequest) int64 {
+	if !isGPUConsumingRequest(*request) {
+		return 0
+	}
+	switch request.Exactly.AllocationMode {
+	case resourceapi.DeviceAllocationModeExactCount:
+		// Default to 1 if Count is not specified for ExactCount mode
+		return max(request.Exactly.Count, 1)
+	case resourceapi.DeviceAllocationModeAll:
+		// An "All" request gets every matching device on the node it is allocated on, so its
+		// size is only known once the claim is allocated. Until then, count it as 1 device.
+		if claim.Status.Allocation == nil {
+			return 1
+		}
+		return countAllocatedDevicesForRequest(claim.Status.Allocation, request.Name)
+	default:
+		// Unknown allocation mode, skip this request
+		return 0
+	}
 }
 
 // countAllocatedDevicesForRequest counts the devices an allocation assigned to the named request.

@@ -1,0 +1,6 @@
+kind: Added
+body: |-
+  Count DRA claims for part of a GPU's memory (consumable capacity) as that part of a GPU, given the device capacities from ResourceSlices
+custom:
+  Author: "YichenZhou113"
+  Issue: "3015"
