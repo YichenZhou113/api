@@ -10,9 +10,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -90,7 +92,7 @@ func TestExtractDRAGPUsFromClaims(t *testing.T) {
 		shareableSlice("node-a", 1, map[string]capacityMap{"gpu-0": memoryCapacity("48Gi", nil)}),
 		shareableSlice("node-b", 1, map[string]capacityMap{"gpu-0": memoryCapacity("24Gi", nil)}),
 		shareableSlice("node-c", 1, map[string]capacityMap{"gpu-0": {"cores": {Value: resource.MustParse("100")}}}),
-	}, nil)
+	}, nil, true)
 	wholeResult := resourceapi.DeviceRequestAllocationResult{Request: "gpu", Driver: shareTestDriver, Pool: "node-a", Device: "gpu-1"}
 
 	allMode := shareClaim(0, memoryRequest("12Gi"), shareResult("node-a", "gpu-0", "s1", "12Gi"), shareResult("node-b", "gpu-0", "s2", "12Gi"))
@@ -119,7 +121,7 @@ func TestExtractDRAGPUsFromClaims(t *testing.T) {
 		"All request with shares":          {[]*resourceapi.ResourceClaim{allMode}, capacities, DRAGPUs{NanoShares: 750_000_000}},
 		"admin access":                     {[]*resourceapi.ResourceClaim{admin}, capacities, DRAGPUs{}},
 		"synthetic extended resource":      {[]*resourceapi.ResourceClaim{extended}, capacities, DRAGPUs{}},
-		"share of an unknown device":       {[]*resourceapi.ResourceClaim{shareClaim(1, nil, shareResult("gone", "gpu-0", "s1", "12Gi"))}, capacities, DRAGPUs{NanoShares: NanoGPUsPerGPU}},
+		"share of an unpublished device":   {[]*resourceapi.ResourceClaim{shareClaim(1, nil, shareResult("gone", "gpu-0", "s1", "12Gi"))}, capacities, DRAGPUs{NanoShares: 250_000_000}},
 		"share of a device without memory": {[]*resourceapi.ResourceClaim{shareClaim(1, nil, shareResult("node-c", "gpu-0", "s1", "12Gi"))}, capacities, DRAGPUs{NanoShares: NanoGPUsPerGPU}},
 		"share without consumed capacity":  {[]*resourceapi.ResourceClaim{shareClaim(1, nil, noConsumed)}, capacities, DRAGPUs{NanoShares: NanoGPUsPerGPU}},
 		"share, capacities not known":      {[]*resourceapi.ResourceClaim{shareClaim(1, nil, shareResult("node-a", "gpu-0", "s1", "12Gi"))}, nil, DRAGPUs{NanoShares: NanoGPUsPerGPU}},
@@ -145,7 +147,7 @@ func TestExtractDRAGPUsFromClaims(t *testing.T) {
 func TestExtractDRAGPUsFromClaims_WholeDevicesMatchDeviceCount(t *testing.T) {
 	capacities := NewGPUDeviceCapacities([]*resourceapi.ResourceSlice{
 		shareableSlice("node-a", 1, map[string]capacityMap{"gpu-0": memoryCapacity("48Gi", nil)}),
-	}, nil)
+	}, nil, true)
 	claims := []*resourceapi.ResourceClaim{shareClaim(3, nil), shareClaim(0, nil)}
 	want := ExtractDRAGPUResourcesFromClaims(claims)
 	for _, known := range []*GPUDeviceCapacities{nil, capacities} {
@@ -187,7 +189,7 @@ func TestEstimateShare_RequestPolicy(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			capacities := NewGPUDeviceCapacities([]*resourceapi.ResourceSlice{
 				shareableSlice("node-a", 1, map[string]capacityMap{"gpu-0": memoryCapacity("40Gi", tt.policy)}),
-			}, nil)
+			}, nil, true)
 			request := &resourceapi.CapacityRequirements{Requests: map[resourceapi.QualifiedName]resource.Quantity{"memory": resource.MustParse(tt.request)}}
 			for range 2 { // the second call is answered from the cache
 				got, found := capacities.estimateShare(request)
@@ -218,7 +220,7 @@ func TestEstimateShare_MemoryNotRequested(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			capacities := NewGPUDeviceCapacities([]*resourceapi.ResourceSlice{
 				shareableSlice("node-a", 1, map[string]capacityMap{"gpu-0": tt.capacity}),
-			}, nil)
+			}, nil, true)
 			got := ExtractDRAGPUsFromClaims([]*resourceapi.ResourceClaim{shareClaim(1, request)}, capacities)
 			assert.Equal(t, DRAGPUs{NanoShares: tt.want}, got[shareTestClass])
 		})
@@ -226,11 +228,11 @@ func TestEstimateShare_MemoryNotRequested(t *testing.T) {
 }
 
 func TestNewGPUDeviceCapacities(t *testing.T) {
-	t.Run("only slices that can host pending claims are used for estimates", func(t *testing.T) {
+	t.Run("only devices of the scheduler's nodes are used for estimates", func(t *testing.T) {
 		large := shareableSlice("large", 1, map[string]capacityMap{"gpu-0": memoryCapacity("80Gi", nil)})
 		small := shareableSlice("small", 1, map[string]capacityMap{"gpu-0": memoryCapacity("40Gi", nil)})
 		capacities := NewGPUDeviceCapacities([]*resourceapi.ResourceSlice{large, small},
-			func(slice *resourceapi.ResourceSlice) bool { return slice.Name == "small" })
+			func(nodeName string) bool { return nodeName == "small" }, true)
 
 		pending := ExtractDRAGPUsFromClaims([]*resourceapi.ResourceClaim{shareClaim(1, memoryRequest("10Gi"))}, capacities)
 		assert.Equal(t, 0.25, pending[shareTestClass].GPUs())
@@ -240,12 +242,32 @@ func TestNewGPUDeviceCapacities(t *testing.T) {
 		assert.Equal(t, 0.125, allocated[shareTestClass].GPUs())
 	})
 
+	t.Run("devices that are not local to one node are used for estimates", func(t *testing.T) {
+		shared := shareableSlice("shared", 1, map[string]capacityMap{"gpu-0": memoryCapacity("40Gi", nil)})
+		shared.Spec.NodeName = nil
+		capacities := NewGPUDeviceCapacities([]*resourceapi.ResourceSlice{shared}, func(string) bool { return false }, true)
+		got := ExtractDRAGPUsFromClaims([]*resourceapi.ResourceClaim{shareClaim(1, memoryRequest("10Gi"))}, capacities)
+		assert.Equal(t, 0.25, got[shareTestClass].GPUs())
+	})
+
+	t.Run("unallocated claims count as whole devices while shares are disabled", func(t *testing.T) {
+		capacities := NewGPUDeviceCapacities([]*resourceapi.ResourceSlice{
+			shareableSlice("node", 1, map[string]capacityMap{"gpu-0": memoryCapacity("40Gi", nil)}),
+		}, nil, false)
+		pending := ExtractDRAGPUsFromClaims([]*resourceapi.ResourceClaim{shareClaim(1, memoryRequest("10Gi"))}, capacities)
+		assert.Equal(t, DRAGPUs{Devices: 1}, pending[shareTestClass])
+		allocated := ExtractDRAGPUsFromClaims([]*resourceapi.ResourceClaim{
+			shareClaim(1, memoryRequest("10Gi"), shareResult("node", "gpu-0", "s1", "10Gi")),
+		}, capacities)
+		assert.Equal(t, 0.25, allocated[shareTestClass].GPUs())
+	})
+
 	t.Run("the newest pool generation wins in any order", func(t *testing.T) {
 		older := shareableSlice("node", 1, map[string]capacityMap{"gpu-0": memoryCapacity("20Gi", nil)})
 		newer := shareableSlice("node", 2, map[string]capacityMap{"gpu-0": memoryCapacity("40Gi", nil)})
 		result := shareResult("node", "gpu-0", "s1", "10Gi")
 		for _, resourceSlices := range [][]*resourceapi.ResourceSlice{{older, newer}, {newer, older}} {
-			share, isShare := NewGPUDeviceCapacities(resourceSlices, nil).AllocatedShare(&result)
+			share, isShare := NewGPUDeviceCapacities(resourceSlices, nil, true).AllocatedShare(&result)
 			assert.True(t, isShare)
 			assert.Equal(t, int64(250_000_000), share)
 		}
@@ -256,10 +278,62 @@ func TestNewGPUDeviceCapacities(t *testing.T) {
 		exclusive.Spec.Devices[0].AllowMultipleAllocations = nil
 		nic := shareableSlice("nic", 1, map[string]capacityMap{"nic-0": memoryCapacity("40Gi", nil)})
 		nic.Spec.Driver = "nic.example.com"
-		capacities := NewGPUDeviceCapacities([]*resourceapi.ResourceSlice{exclusive, nic}, nil)
+		capacities := NewGPUDeviceCapacities([]*resourceapi.ResourceSlice{exclusive, nic}, nil, true)
 		got := ExtractDRAGPUsFromClaims([]*resourceapi.ResourceClaim{shareClaim(1, memoryRequest("10Gi"))}, capacities)
 		assert.Equal(t, DRAGPUs{Devices: 1}, got[shareTestClass])
 	})
+}
+
+// A driver that restarts takes its devices out of the ResourceSlices while pods still use them. Their
+// shares must not grow to whole GPUs.
+func TestAllocatedShare_UnpublishedDevice(t *testing.T) {
+	otherDriver := shareableSlice("other", 1, map[string]capacityMap{"gpu-0": memoryCapacity("96Gi", nil)})
+	otherDriver.Spec.Driver = "gpu.other.com"
+	small := shareableSlice("small", 1, map[string]capacityMap{"gpu-0": memoryCapacity("24Gi", nil)})
+	large := shareableSlice("large", 1, map[string]capacityMap{"gpu-0": memoryCapacity("48Gi", nil)})
+	outOfScope := shareableSlice("out-of-scope", 1, map[string]capacityMap{"gpu-0": memoryCapacity("96Gi", nil)})
+	hasNode := func(nodeName string) bool { return nodeName != "out-of-scope" }
+
+	for name, tt := range map[string]struct {
+		slices        []*resourceapi.ResourceSlice
+		sharesEnabled bool
+		want          int64
+	}{
+		"largest device of the driver":           {[]*resourceapi.ResourceSlice{small, large, otherDriver, outOfScope}, true, 250_000_000},
+		"shares disabled since it was allocated": {[]*resourceapi.ResourceSlice{small, large}, false, 250_000_000},
+		"no other device of the driver":          {[]*resourceapi.ResourceSlice{otherDriver}, true, NanoGPUsPerGPU},
+		"other devices are smaller than the share": {[]*resourceapi.ResourceSlice{
+			shareableSlice("tiny", 1, map[string]capacityMap{"gpu-0": memoryCapacity("8Gi", nil)}),
+		}, true, NanoGPUsPerGPU},
+	} {
+		t.Run(name, func(t *testing.T) {
+			capacities := NewGPUDeviceCapacities(tt.slices, hasNode, tt.sharesEnabled)
+			result := shareResult("gone", "gpu-0", "s1", "12Gi")
+			for range 2 { // the second call is answered from the cache
+				share, isShare := capacities.AllocatedShare(&result)
+				assert.True(t, isShare)
+				assert.Equal(t, tt.want, share)
+			}
+		})
+	}
+}
+
+func TestUnpublishedDevices(t *testing.T) {
+	capacities := NewGPUDeviceCapacities([]*resourceapi.ResourceSlice{
+		shareableSlice("node-a", 1, map[string]capacityMap{"gpu-0": memoryCapacity("48Gi", nil)}),
+	}, nil, true)
+	nic := shareResult("gone", "nic-0", "s1", "12Gi")
+	nic.Driver = "nic.example.com"
+	claims := []*resourceapi.ResourceClaim{
+		shareClaim(1, memoryRequest("12Gi")),
+		shareClaim(1, nil, shareResult("node-a", "gpu-0", "s1", "12Gi")),
+		shareClaim(1, nil, shareResult("gone", "gpu-0", "s1", "12Gi")),
+		shareClaim(1, nil, shareResult("gone", "gpu-0", "s2", "12Gi")),
+		shareClaim(1, nil, resourceapi.DeviceRequestAllocationResult{Request: "gpu", Driver: shareTestDriver, Pool: "gone", Device: "gpu-1"}),
+		shareClaim(1, nil, nic),
+	}
+	assert.Equal(t, []string{shareTestDriver + "/gone/gpu-0"}, capacities.UnpublishedDevices(claims))
+	assert.Empty(t, (*GPUDeviceCapacities)(nil).UnpublishedDevices(claims))
 }
 
 func TestShareCapacity_QualifiedName(t *testing.T) {
@@ -318,9 +392,14 @@ func TestDRAGPUs(t *testing.T) {
 func TestFetchGPUDeviceCapacities(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, resourceapi.AddToScheme(scheme))
-	slice := shareableSlice("node-a", 1, map[string]capacityMap{"gpu-0": memoryCapacity("48Gi", nil)})
+	require.NoError(t, v1.AddToScheme(scheme))
+	inPool := shareableSlice("node-a", 1, map[string]capacityMap{"gpu-0": memoryCapacity("48Gi", nil)})
+	otherPool := shareableSlice("node-b", 1, map[string]capacityMap{"gpu-0": memoryCapacity("96Gi", nil)})
+	nodeA := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{"pool": "a"}}}
+	nodeB := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-b", Labels: map[string]string{"pool": "b"}}}
+	selector := labels.SelectorFromSet(labels.Set{"pool": "a"})
 	lists := 0
-	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(slice).WithInterceptorFuncs(interceptor.Funcs{
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(inPool, otherPool, nodeA, nodeB).WithInterceptorFuncs(interceptor.Funcs{
 		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			lists++
 			return c.List(ctx, list, opts...)
@@ -331,17 +410,17 @@ func TestFetchGPUDeviceCapacities(t *testing.T) {
 	whole := []*resourceapi.ResourceClaim{shareClaim(1, nil)}
 
 	for _, claims := range [][]*resourceapi.ResourceClaim{pending, allocated} {
-		capacities, err := FetchGPUDeviceCapacities(context.Background(), claims, kubeClient, "V1")
+		capacities, err := FetchGPUDeviceCapacities(context.Background(), claims, kubeClient, "V1", selector, true)
 		require.NoError(t, err)
 		quantity := DRAGPUResourceList(claims, capacities)[shareTestClass]
 		assert.Equal(t, "250m", quantity.String())
 	}
-	assert.Equal(t, 2, lists)
+	assert.Equal(t, 4, lists)
 
 	for version, claims := range map[string][]*resourceapi.ResourceClaim{"V1": whole, "V1beta1": pending, "": pending} {
-		capacities, err := FetchGPUDeviceCapacities(context.Background(), claims, kubeClient, version)
+		capacities, err := FetchGPUDeviceCapacities(context.Background(), claims, kubeClient, version, selector, true)
 		require.NoError(t, err)
 		assert.Nil(t, capacities)
 	}
-	assert.Equal(t, 2, lists, "slices are only listed when a claim needs them")
+	assert.Equal(t, 4, lists, "slices and nodes are only listed when a claim needs them")
 }

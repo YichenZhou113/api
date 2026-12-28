@@ -15,6 +15,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -75,30 +76,46 @@ type gpuDevice struct {
 	capacity   map[resourceapi.QualifiedName]resourceapi.DeviceCapacity
 }
 
+type shareableGPU struct {
+	driver   string
+	capacity map[resourceapi.QualifiedName]resourceapi.DeviceCapacity
+}
+
 // GPUDeviceCapacities holds the capacities of the GPU devices published in ResourceSlices. They are
 // needed to tell how much of a GPU a claim's share is. A nil value knows no devices.
 type GPUDeviceCapacities struct {
-	devices   map[gpuDeviceKey]gpuDevice
-	shareable []map[resourceapi.QualifiedName]resourceapi.DeviceCapacity
+	devices map[gpuDeviceKey]gpuDevice
+
+	// inScope are the shareable devices of the scheduler's nodes. Shares whose device is not known are
+	// estimated from them.
+	inScope       []shareableGPU
+	sharesEnabled bool
 
 	estimatesLock sync.Mutex
 	estimates     map[string]int64
 }
 
-// NewGPUDeviceCapacities indexes the GPU devices of the slices. Unallocated claims are estimated
-// from the slices for which canHostPending returns true; a nil canHostPending accepts every slice.
+// NewGPUDeviceCapacities indexes the GPU devices of the slices.
+//
+// hasNode and sharesEnabled describe the scheduler that places the pods. Every component that counts
+// the GPUs of a claim has to pass the same, or their estimates for unallocated claims differ:
+//   - hasNode reports whether the scheduler uses the node. A nil hasNode accepts every node.
+//   - sharesEnabled is whether its DRA allocator can allocate shares (the DRAConsumableCapacity
+//     feature). Without it the allocator ignores the capacity a claim requests.
 func NewGPUDeviceCapacities(
-	resourceSlices []*resourceapi.ResourceSlice, canHostPending func(*resourceapi.ResourceSlice) bool,
+	resourceSlices []*resourceapi.ResourceSlice, hasNode func(nodeName string) bool, sharesEnabled bool,
 ) *GPUDeviceCapacities {
 	capacities := &GPUDeviceCapacities{
-		devices:   map[gpuDeviceKey]gpuDevice{},
-		estimates: map[string]int64{},
+		devices:       map[gpuDeviceKey]gpuDevice{},
+		sharesEnabled: sharesEnabled,
+		estimates:     map[string]int64{},
 	}
 	for _, slice := range resourceSlices {
 		if !IsGPUDeviceClass(slice.Spec.Driver) {
 			continue
 		}
-		hostsPending := canHostPending == nil || canHostPending(slice)
+		// Devices that are not local to one node can be used from any node.
+		inScope := hasNode == nil || slice.Spec.NodeName == nil || hasNode(*slice.Spec.NodeName)
 		for i := range slice.Spec.Devices {
 			device := &slice.Spec.Devices[i]
 			// Only these devices can be allocated as shares, so no others are ever looked up.
@@ -110,8 +127,8 @@ func NewGPUDeviceCapacities(
 			if known, found := capacities.devices[key]; !found || slice.Spec.Pool.Generation > known.generation {
 				capacities.devices[key] = gpuDevice{generation: slice.Spec.Pool.Generation, capacity: device.Capacity}
 			}
-			if hostsPending {
-				capacities.shareable = append(capacities.shareable, device.Capacity)
+			if inScope {
+				capacities.inScope = append(capacities.inScope, shareableGPU{driver: slice.Spec.Driver, capacity: device.Capacity})
 			}
 		}
 	}
@@ -119,8 +136,8 @@ func NewGPUDeviceCapacities(
 }
 
 // AllocatedShare returns how much of its GPU an allocation result takes, in nano-GPUs. isShare is
-// false when the result holds a whole device. A share whose size cannot be told, because its device
-// is not published or has no memory capacity, counts as a whole GPU.
+// false when the result holds a whole device. A share counts as a whole GPU if its size cannot be told,
+// because its device has no memory capacity, or is not published and cannot be estimated.
 func (c *GPUDeviceCapacities) AllocatedShare(result *resourceapi.DeviceRequestAllocationResult) (nanoGPUs int64, isShare bool) {
 	if result.ShareID == nil {
 		return 0, false
@@ -128,33 +145,88 @@ func (c *GPUDeviceCapacities) AllocatedShare(result *resourceapi.DeviceRequestAl
 	if c == nil {
 		return NanoGPUsPerGPU, true
 	}
-	device, found := c.devices[gpuDeviceKey{driver: result.Driver, pool: result.Pool, device: result.Device}]
+	device, found := c.devices[gpuDeviceKeyOf(result)]
 	if !found {
-		return NanoGPUsPerGPU, true
+		return c.estimateUnpublishedShare(result), true
 	}
-	name, capacity, found := shareCapacity(device.capacity)
+	if share, fits := consumedShare(result.ConsumedCapacity, device.capacity); fits {
+		return share, true
+	}
+	return NanoGPUsPerGPU, true
+}
+
+// UnpublishedDevices returns the GPU devices, as driver/pool/device, that the claims hold shares of but
+// no ResourceSlice publishes, for example while their driver restarts. These shares are estimated.
+func (c *GPUDeviceCapacities) UnpublishedDevices(claims []*resourceapi.ResourceClaim) []string {
+	if c == nil {
+		return nil
+	}
+	var unpublished []string
+	for _, claim := range claims {
+		if claim.Status.Allocation == nil {
+			continue
+		}
+		for i := range claim.Status.Allocation.Devices.Results {
+			result := &claim.Status.Allocation.Devices.Results[i]
+			if result.ShareID == nil || !IsGPUDeviceClass(result.Driver) {
+				continue
+			}
+			if _, found := c.devices[gpuDeviceKeyOf(result)]; !found {
+				unpublished = append(unpublished, result.Driver+"/"+result.Pool+"/"+result.Device)
+			}
+		}
+	}
+	slices.Sort(unpublished)
+	return slices.Compact(unpublished)
+}
+
+func gpuDeviceKeyOf(result *resourceapi.DeviceRequestAllocationResult) gpuDeviceKey {
+	return gpuDeviceKey{driver: result.Driver, pool: result.Pool, device: result.Device}
+}
+
+// estimateUnpublishedShare returns the size of an allocated share whose device is not published, taken
+// from the driver's other devices. Counting it as a whole GPU would raise what its queue is charged for
+// pods that are already running, and could get other pods of the queue reclaimed.
+func (c *GPUDeviceCapacities) estimateUnpublishedShare(result *resourceapi.DeviceRequestAllocationResult) int64 {
+	share, found := c.smallestShare(result.Driver, result.ConsumedCapacity,
+		func(device shareableGPU) (int64, bool) {
+			if device.driver != result.Driver {
+				return 0, false
+			}
+			return consumedShare(result.ConsumedCapacity, device.capacity)
+		})
 	if !found {
-		return NanoGPUsPerGPU, true
+		return NanoGPUsPerGPU
 	}
-	consumed, found := result.ConsumedCapacity[name]
-	if !found {
-		return NanoGPUsPerGPU, true
-	}
-	return nanoRatio(consumed, capacity.Value), true
+	return share
 }
 
 // estimateShare returns how much of a GPU each device of an unallocated request will take, in
-// nano-GPUs. The exact share depends on the device the request is allocated, so this is the share of
-// the largest device that can hold it. found is false if no known device can.
-//
-// The largest device gives the smallest share: a queue without room for it has no room for the
-// request on any device, while a larger estimate would reject requests that fit.
+// nano-GPUs. The exact share depends on the device the request is allocated. found is false if no known
+// device can hold the request.
 func (c *GPUDeviceCapacities) estimateShare(request *resourceapi.CapacityRequirements) (nanoGPUs int64, found bool) {
-	if c == nil || request == nil || len(request.Requests) == 0 || len(c.shareable) == 0 {
+	if c == nil || !c.sharesEnabled || request == nil || len(request.Requests) == 0 {
+		return 0, false
+	}
+	return c.smallestShare("", request.Requests, func(device shareableGPU) (int64, bool) {
+		return requestedShare(request, device.capacity)
+	})
+}
+
+// smallestShare returns the smallest share that shareOf gives for the devices in scope, which is that
+// of the largest device. Results are cached by driver and amounts.
+//
+// A queue without room for the smallest share has no room for the claim on any device, while a larger
+// estimate would reject claims that fit.
+func (c *GPUDeviceCapacities) smallestShare(
+	driver string, amounts map[resourceapi.QualifiedName]resource.Quantity,
+	shareOf func(shareableGPU) (nanoGPUs int64, fits bool),
+) (nanoGPUs int64, found bool) {
+	if len(c.inScope) == 0 {
 		return 0, false
 	}
 
-	key := capacityRequestKey(request)
+	key := estimateKey(driver, amounts)
 	c.estimatesLock.Lock()
 	defer c.estimatesLock.Unlock()
 	if estimate, cached := c.estimates[key]; cached {
@@ -162,8 +234,8 @@ func (c *GPUDeviceCapacities) estimateShare(request *resourceapi.CapacityRequire
 	}
 
 	estimate := int64(-1)
-	for _, capacity := range c.shareable {
-		share, fits := requestedShare(request, capacity)
+	for _, device := range c.inScope {
+		share, fits := shareOf(device)
 		if fits && (estimate < 0 || share < estimate) {
 			estimate = share
 		}
@@ -172,13 +244,30 @@ func (c *GPUDeviceCapacities) estimateShare(request *resourceapi.CapacityRequire
 	return estimate, estimate >= 0
 }
 
-func capacityRequestKey(request *resourceapi.CapacityRequirements) string {
-	parts := make([]string, 0, len(request.Requests))
-	for name, quantity := range request.Requests {
+func estimateKey(driver string, amounts map[resourceapi.QualifiedName]resource.Quantity) string {
+	parts := make([]string, 0, len(amounts))
+	for name, quantity := range amounts {
 		parts = append(parts, string(name)+"="+quantity.String())
 	}
 	slices.Sort(parts)
-	return strings.Join(parts, ",")
+	return driver + ":" + strings.Join(parts, ",")
+}
+
+// consumedShare returns the share of a device with the given capacity that an allocation consumes. fits
+// is false if the device has no memory capacity, or less than what is consumed.
+func consumedShare(
+	amounts map[resourceapi.QualifiedName]resource.Quantity,
+	deviceCapacity map[resourceapi.QualifiedName]resourceapi.DeviceCapacity,
+) (nanoGPUs int64, fits bool) {
+	name, capacity, found := shareCapacity(deviceCapacity)
+	if !found {
+		return 0, false
+	}
+	consumed, found := amounts[name]
+	if !found || consumed.Cmp(capacity.Value) > 0 {
+		return 0, false
+	}
+	return nanoRatio(consumed, capacity.Value), true
 }
 
 // requestedShare returns the share of a device with the given capacity that the request would be
@@ -387,23 +476,36 @@ func NeedsGPUDeviceCapacities(claims []*resourceapi.ResourceClaim) bool {
 }
 
 // FetchGPUDeviceCapacities returns the device capacities needed to count the claims' GPUs, or nil if
-// they are not needed. Shares only exist in clusters that serve the v1 API.
+// they are not needed. nodeSelector selects the nodes of the scheduler that places the pods; for
+// sharesEnabled see NewGPUDeviceCapacities. Shares only exist in clusters that serve the v1 API.
 func FetchGPUDeviceCapacities(
 	ctx context.Context, claims []*resourceapi.ResourceClaim, kubeClient client.Client, draAPIVersion string,
+	nodeSelector labels.Selector, sharesEnabled bool,
 ) (*GPUDeviceCapacities, error) {
 	if draAPIVersion != "V1" || !NeedsGPUDeviceCapacities(claims) {
 		return nil, nil
 	}
+	// The objects are only read, so a cached client does not need to copy them.
 	sliceList := &resourceapi.ResourceSliceList{}
-	// The slices are only read, so a cached client does not need to copy them.
 	if err := kubeClient.List(ctx, sliceList, client.UnsafeDisableDeepCopy); err != nil {
 		return nil, fmt.Errorf("failed to list resource slices: %w", err)
 	}
+	nodeList := &v1.NodeList{}
+	if err := kubeClient.List(ctx, nodeList, client.UnsafeDisableDeepCopy,
+		client.MatchingLabelsSelector{Selector: nodeSelector}); err != nil {
+		return nil, fmt.Errorf("failed to list nodes: %w", err)
+	}
+
 	resourceSlices := make([]*resourceapi.ResourceSlice, 0, len(sliceList.Items))
 	for i := range sliceList.Items {
 		resourceSlices = append(resourceSlices, &sliceList.Items[i])
 	}
-	return NewGPUDeviceCapacities(resourceSlices, nil), nil
+	nodeNames := make(map[string]bool, len(nodeList.Items))
+	for i := range nodeList.Items {
+		nodeNames[nodeList.Items[i].Name] = true
+	}
+	hasNode := func(nodeName string) bool { return nodeNames[nodeName] }
+	return NewGPUDeviceCapacities(resourceSlices, hasNode, sharesEnabled), nil
 }
 
 // DRAGPUResourceList returns the GPUs that the claims take as a resource list keyed by device class.
